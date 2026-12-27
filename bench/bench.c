@@ -49,6 +49,7 @@
 
 static int perf_fd_cycles = -1;
 static int perf_fd_insns  = -1;
+static int perf_fd_cache_misses = -1;
 
 static int perf_open_one(uint32_t type, uint64_t config, int group_fd) {
     struct perf_event_attr pe;
@@ -64,17 +65,24 @@ static int perf_open_one(uint32_t type, uint64_t config, int group_fd) {
     return (int)fd;
 }
 
-static void perf_init(void) {
+static void perf_init(int want_cache_misses) {
     perf_fd_cycles =
         perf_open_one(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES, -1);
     perf_fd_insns =
         perf_open_one(PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS, -1);
 
-    if (perf_fd_cycles < 0 || perf_fd_insns < 0)
+    if (want_cache_misses)
+        perf_fd_cache_misses =
+            perf_open_one(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CACHE_MISSES, -1);
+
+    if (perf_fd_cycles < 0 || perf_fd_insns < 0 ||
+        (want_cache_misses && perf_fd_cache_misses < 0))
         fprintf(stderr,
                 "warning: perf counters unavailable (%s); "
-                "cycles/instructions will be blank\n",
-                strerror(errno));
+                "%s will be blank\n",
+                strerror(errno),
+                want_cache_misses ? "missing counter columns"
+                                  : "cycles/instructions");
 }
 
 static void perf_start(void) {
@@ -86,11 +94,18 @@ static void perf_start(void) {
         ioctl(perf_fd_insns, PERF_EVENT_IOC_RESET, 0);
         ioctl(perf_fd_insns, PERF_EVENT_IOC_ENABLE, 0);
     }
+    if (perf_fd_cache_misses >= 0) {
+        ioctl(perf_fd_cache_misses, PERF_EVENT_IOC_RESET, 0);
+        ioctl(perf_fd_cache_misses, PERF_EVENT_IOC_ENABLE, 0);
+    }
 }
 
-static void perf_stop(long long *cycles, long long *insns) {
+static void perf_stop(long long *cycles, long long *insns,
+                      long long *cache_misses) {
     *cycles = -1;
     *insns = -1;
+    if (cache_misses)
+        *cache_misses = -1;
 
     if (perf_fd_cycles >= 0) {
         ioctl(perf_fd_cycles, PERF_EVENT_IOC_DISABLE, 0);
@@ -103,6 +118,13 @@ static void perf_stop(long long *cycles, long long *insns) {
         if (read(perf_fd_insns, insns, sizeof(*insns)) != sizeof(*insns))
             *insns = -1;
     }
+
+    if (cache_misses && perf_fd_cache_misses >= 0) {
+        ioctl(perf_fd_cache_misses, PERF_EVENT_IOC_DISABLE, 0);
+        if (read(perf_fd_cache_misses, cache_misses, sizeof(*cache_misses)) !=
+            sizeof(*cache_misses))
+            *cache_misses = -1;
+    }
 }
 
 static void perf_close(void) {
@@ -110,13 +132,18 @@ static void perf_close(void) {
         close(perf_fd_cycles);
     if (perf_fd_insns >= 0)
         close(perf_fd_insns);
+    if (perf_fd_cache_misses >= 0)
+        close(perf_fd_cache_misses);
 }
 #else
-static void perf_init(void) {}
+static void perf_init(int want_cache_misses) { (void)want_cache_misses; }
 static void perf_start(void) {}
-static void perf_stop(long long *cycles, long long *insns) {
+static void perf_stop(long long *cycles, long long *insns,
+                      long long *cache_misses) {
     *cycles = -1;
     *insns = -1;
+    if (cache_misses)
+        *cache_misses = -1;
 }
 static void perf_close(void) {}
 #endif
@@ -171,9 +198,12 @@ KERNEL_WRAP(contig_f32_w,   rvsp_spgemm_contig_f32)
 KERNEL_WRAP(adaptive_f32_w, rvsp_spgemm_adaptive_f32)
 #endif
 
+typedef void (*numeric_fn)(RVSP_NUMERIC_PARAMS);
+
 typedef struct {
     const char   *name;
     spgemm_fn     fn;
+    numeric_fn    numeric;
     rvsp_dtype_t  dtype;
     const char   *dtype_str;
     spgemm_fn     ref;
@@ -182,16 +212,16 @@ typedef struct {
 
 /* Each current kernel is validated against the matching scalar reference. */
 static const kernel_entry_t KERNELS[] = {
-    { "scalar_f32", scalar_f32_w, RVSP_DTYPE_FP32, "f32",
-      scalar_f32_w, "scalar_f32" },
+    { "scalar_f32", scalar_f32_w, rvsp_spgemm_scalar_f32_numeric,
+      RVSP_DTYPE_FP32, "f32", scalar_f32_w, "scalar_f32" },
 
 #if defined(__riscv_vector)
-    { "rvv_f32", rvv_f32_w, RVSP_DTYPE_FP32, "f32",
-      scalar_f32_w, "scalar_f32" },
-    { "contig_f32", contig_f32_w, RVSP_DTYPE_FP32, "f32",
-      scalar_f32_w, "scalar_f32" },
-    { "adaptive_f32", adaptive_f32_w, RVSP_DTYPE_FP32, "f32",
-      scalar_f32_w, "scalar_f32" },
+    { "rvv_f32", rvv_f32_w, rvsp_spgemm_rvv_f32_numeric,
+      RVSP_DTYPE_FP32, "f32", scalar_f32_w, "scalar_f32" },
+    { "contig_f32", contig_f32_w, rvsp_spgemm_contig_f32_numeric,
+      RVSP_DTYPE_FP32, "f32", scalar_f32_w, "scalar_f32" },
+    { "adaptive_f32", adaptive_f32_w, rvsp_spgemm_adaptive_f32_numeric,
+      RVSP_DTYPE_FP32, "f32", scalar_f32_w, "scalar_f32" },
 #endif
 };
 
@@ -533,11 +563,192 @@ static void free_raw(raw_csr_t *raw) {
     "rows,cols,nnz_a,nnz_b,nnz_c,flops,op_mean,op_max,op_var," \
     "run,time_s,gops,correct,cycles,instructions"
 
+#define PHASE_CSV_HEADER \
+    "label,kernel,arm,build,march,cflags,cc_version,dtype," \
+    "rows,cols,nnz_a,nnz_b,nnz_c,flops,op_mean,op_max,op_var," \
+    "run,count_s,fill_s,numeric_s,total_s,gops_numeric,correct," \
+    "count_cycles,count_instructions,count_cache_misses," \
+    "fill_cycles,fill_instructions,fill_cache_misses," \
+    "numeric_cycles,numeric_instructions,numeric_cache_misses"
+
+static void print_opt_ll(long long val, const char *sep) {
+    if (val >= 0)
+        printf("%lld%s", val, sep);
+    else
+        printf("%s", sep);
+}
+
+static int run_phases(
+    const kernel_entry_t *K,
+    const rvsp_csr_matrix_t *A,
+    const rvsp_csr_matrix_t *B,
+    const rvsp_csr_matrix_t *Cref,
+    int have_ref,
+    int runs,
+    int warmup,
+    const char *label,
+    const char *arm,
+    const char *build,
+    const char *march,
+    const char *cflags,
+    const char *cc_version,
+    double flops,
+    double op_mean,
+    double op_max,
+    double op_var) {
+
+    if (K->dtype != RVSP_DTYPE_FP32 || !K->numeric) {
+        fprintf(stderr,
+                "--phases is currently supported only for fp32 kernels\n");
+        return 2;
+    }
+    if (!have_ref) {
+        fprintf(stderr, "--phases requires a reference output to size C\n");
+        return 1;
+    }
+
+    const size_t alloc_nnz = Cref->nnz > 0 ? (size_t)Cref->nnz : 1;
+    const size_t b_cols = (size_t)B->cols;
+
+    uint8_t *mark = calloc(b_cols, sizeof(uint8_t));
+    int32_t *touched = malloc(b_cols * sizeof(int32_t));
+    int32_t *scratch = malloc(b_cols * sizeof(int32_t));
+    float *acc = calloc(b_cols, sizeof(float));
+    int32_t *c_row_ptr = malloc(((size_t)A->rows + 1) * sizeof(int32_t));
+    int32_t *c_col_idx = malloc(alloc_nnz * sizeof(int32_t));
+    float *c_values = malloc(alloc_nnz * sizeof(float));
+
+    int rc = 0;
+
+    if (!mark || !touched || !scratch || !acc ||
+        !c_row_ptr || !c_col_idx || !c_values) {
+        fprintf(stderr, "phase buffer allocation failed\n");
+        rc = 1;
+        goto out;
+    }
+
+    rvsp_csr_matrix_t C = {0};
+    C.rows = A->rows;
+    C.cols = B->cols;
+    C.row_ptr = c_row_ptr;
+    C.col_idx = c_col_idx;
+    C.values = c_values;
+    C.dtype = RVSP_DTYPE_FP32;
+    C.format = RVSP_FORMAT_CSR;
+
+    for (int w = 0; w < warmup; w++) {
+        int64_t total_nnz = 0;
+        rvsp_status_t st = rvsp_symbolic_count(
+            A->rows, A->row_ptr, A->col_idx, B->row_ptr, B->col_idx,
+            mark, touched, c_row_ptr, NULL, &total_nnz);
+        if (st != RVSP_SUCCESS || total_nnz > (int64_t)Cref->nnz) {
+            fprintf(stderr, "symbolic count failed during warmup (%d)\n",
+                    (int)st);
+            rc = 1;
+            goto out;
+        }
+
+        rvsp_symbolic_fill(
+            A->rows, B->cols, A->row_ptr, A->col_idx, B->row_ptr, B->col_idx,
+            mark, scratch, c_row_ptr, c_col_idx);
+
+        K->numeric(
+            A->rows,
+            A->row_ptr, A->col_idx, (const float *)A->values,
+            B->row_ptr, B->col_idx, (const float *)B->values,
+            acc, c_row_ptr, c_col_idx, c_values);
+    }
+
+    perf_init(1);
+
+    for (int r = 0; r < runs; r++) {
+        long long cnt_cyc = -1, cnt_ins = -1, cnt_cm = -1;
+        long long fill_cyc = -1, fill_ins = -1, fill_cm = -1;
+        long long num_cyc = -1, num_ins = -1, num_cm = -1;
+        double count_s = 0.0, fill_s = 0.0, numeric_s = 0.0;
+        int64_t total_nnz = 0;
+        int correct = 0;
+        int32_t nnz_c = 0;
+
+        perf_start();
+        double t0 = now_seconds();
+        rvsp_status_t st = rvsp_symbolic_count(
+            A->rows, A->row_ptr, A->col_idx, B->row_ptr, B->col_idx,
+            mark, touched, c_row_ptr, NULL, &total_nnz);
+        double t1 = now_seconds();
+        perf_stop(&cnt_cyc, &cnt_ins, &cnt_cm);
+        count_s = t1 - t0;
+
+        if (st == RVSP_SUCCESS && total_nnz <= (int64_t)Cref->nnz) {
+            perf_start();
+            double t2 = now_seconds();
+            rvsp_symbolic_fill(
+                A->rows, B->cols, A->row_ptr, A->col_idx,
+                B->row_ptr, B->col_idx,
+                mark, scratch, c_row_ptr, c_col_idx);
+            double t3 = now_seconds();
+            perf_stop(&fill_cyc, &fill_ins, &fill_cm);
+            fill_s = t3 - t2;
+
+            perf_start();
+            double t4 = now_seconds();
+            K->numeric(
+                A->rows,
+                A->row_ptr, A->col_idx, (const float *)A->values,
+                B->row_ptr, B->col_idx, (const float *)B->values,
+                acc, c_row_ptr, c_col_idx, c_values);
+            double t5 = now_seconds();
+            perf_stop(&num_cyc, &num_ins, &num_cm);
+            numeric_s = t5 - t4;
+
+            nnz_c = c_row_ptr[A->rows];
+            C.nnz = nnz_c;
+            correct = csr_equal(&C, Cref, K->dtype);
+        }
+
+        double total_s = count_s + fill_s + numeric_s;
+        double gops_num =
+            (numeric_s > 0.0) ? (flops / numeric_s) / 1e9 : 0.0;
+
+        printf(
+            "%s,%s,%s,%s,%s,%s,%s,%s,"
+            "%d,%d,%d,%d,%d,%.0f,%.4f,%.0f,%.4f,"
+            "%d,%.9f,%.9f,%.9f,%.9f,%.4f,%d,",
+            label, K->name, arm, build, march, cflags, cc_version,
+            K->dtype_str, A->rows, A->cols, A->nnz, B->nnz, nnz_c,
+            flops, op_mean, op_max, op_var,
+            r, count_s, fill_s, numeric_s, total_s, gops_num, correct);
+
+        print_opt_ll(cnt_cyc, ",");
+        print_opt_ll(cnt_ins, ",");
+        print_opt_ll(cnt_cm, ",");
+        print_opt_ll(fill_cyc, ",");
+        print_opt_ll(fill_ins, ",");
+        print_opt_ll(fill_cm, ",");
+        print_opt_ll(num_cyc, ",");
+        print_opt_ll(num_ins, ",");
+        print_opt_ll(num_cm, "\n");
+        fflush(stdout);
+    }
+
+    perf_close();
+
+out:
+    free(mark);
+    free(touched);
+    free(scratch);
+    free(acc);
+    free(c_row_ptr);
+    free(c_col_idx);
+    free(c_values);
+    return rc;
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
         "usage: %s --kernel NAME "
         "(--gen R C DENSITY SEED | --mtx A.mtx B.mtx | --mtx-sq M.mtx)\n"
-        "          [--runs N] [--warmup W] [--label TAG] [--header]\n"
+        "          [--runs N] [--warmup W] [--label TAG] [--header] [--phases]\n"
         "          [--arm ARM] [--build TAG] [--march FLAGS] [--cflags FLAGS]\n"
         "          [--cc-version VER]\n"
         "arms:    baseline autovec intrinsic adaptive\n"
@@ -578,6 +789,7 @@ int main(int argc, char **argv) {
     int runs = 10;
     int warmup = 3;
     int header = 0;
+    int phases = 0;
 
     enum {
         SRC_NONE,
@@ -615,6 +827,8 @@ int main(int argc, char **argv) {
             cc_version = argv[++i];
         else if (!strcmp(argv[i], "--header"))
             header = 1;
+        else if (!strcmp(argv[i], "--phases"))
+            phases = 1;
         else if (!strcmp(argv[i], "--gen") && i + 4 < argc) {
             src = SRC_GEN;
             gen_r = atoi(argv[++i]);
@@ -639,7 +853,7 @@ int main(int argc, char **argv) {
     }
 
     if (header)
-        printf("%s\n", CSV_HEADER);
+        printf("%s\n", phases ? PHASE_CSV_HEADER : CSV_HEADER);
 
     if (reject_comma(label, "--label") ||
         reject_comma(arm, "--arm") ||
@@ -829,6 +1043,15 @@ int main(int argc, char **argv) {
         free(kernel_ops);
     }
 
+    int rc = 0;
+
+    if (phases) {
+        rc = run_phases(K, &A, &B, &Cref, have_ref, runs, warmup,
+                        label, arm, build, march, cflags, cc_version,
+                        flops, op_mean, op_max, op_var);
+        goto cleanup;
+    }
+
     /* Warm up the kernel before collecting measurements. */
     for (int w = 0; w < warmup; w++) {
         rvsp_csr_matrix_t Cw = {0};
@@ -839,7 +1062,7 @@ int main(int argc, char **argv) {
     }
 
     /* Timed runs. */
-    perf_init();
+    perf_init(0);
 
     for (int r = 0; r < runs; r++) {
         rvsp_csr_matrix_t C = {0};
@@ -860,7 +1083,7 @@ int main(int argc, char **argv) {
 
         double t1 = now_seconds();
 
-        perf_stop(&cycles, &insns);
+        perf_stop(&cycles, &insns, NULL);
 
         double dt = t1 - t0;
         int correct = 0;
@@ -921,6 +1144,7 @@ int main(int argc, char **argv) {
 
     perf_close();
 
+cleanup:
     /* Release benchmark resources. */
     free(ws);
     free(op_counts);
@@ -955,5 +1179,5 @@ int main(int argc, char **argv) {
         }
     }
 
-    return 0;
+    return rc;
 }

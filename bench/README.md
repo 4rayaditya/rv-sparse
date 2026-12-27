@@ -72,6 +72,12 @@ bash bench/run_bench.sh --dtype f32 --runs 30
 | `--runs N` | timed runs per config, default 10 |
 | `--experiments PATH` | alternate experiment table |
 
+`bench` also accepts `--phases` to time `rvsp_symbolic_count`,
+`rvsp_symbolic_fill`, and `*_numeric` separately with pre-allocated `C` and
+scratch buffers outside the timed region. It emits its own CSV header (including
+per-phase `cycles`, `instructions`, and `cache_misses` under `-DUSE_PERF`),
+leaving the default CSV format unchanged for `run_bench.sh` and `analyze.py`.
+
 Runs resume safely. A config counts as done only at exactly `RUNS` rows, and a
 partial group is rerun rather than topped up, so interrupting a sweep is fine.
 
